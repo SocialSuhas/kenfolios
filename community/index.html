@@ -1715,7 +1715,7 @@ display:block;width:100%!important;inline-size:100%!important;min-width:0!import
         </div>
 
         <div class="kfplan-price">
-          <div class="amount">₹1,999</div>
+          <div class="amount" data-kf-plan-price>₹1,999</div>
           <div class="freq">One-time — <small>inclusive of GST</small></div>
         </div>
 
@@ -1752,7 +1752,7 @@ display:block;width:100%!important;inline-size:100%!important;min-width:0!import
 </ul>
 
         <div class="kfplan-cta">
-          <button class="kfplan-btn" type="button"
+          <button class="kfplan-btn" type="button" data-kf-plan-price-cta
                   onclick="document.getElementById('joinBtn')?.click()"
                   aria-label="Pay Now to join KenFolios">
             Pay ₹1,999 — Join Now
@@ -4134,11 +4134,11 @@ wrap.appendChild(box);
     // PRODUCT + fee note
     const prod = document.createElement('div');
     prod.style.marginTop = '14px';
-    const basePrice = (order.product && order.product.base_price) ? order.product.base_price : null;
+    let basePrice = (order.product && order.product.base_price) ? Number(order.product.base_price) : null;
     prod.innerHTML =
       `<div style="display:flex;justify-content:space-between;border-top:1px dashed #ddd;padding-top:12px">
         <div><strong>${order.product ? order.product.name : 'Activation fee'}</strong><div style="font-size:.85rem;color:#666">Activation Fee</div></div>
-        <div style="font-weight:700">${basePrice ? formatINR(basePrice) : '—'}</div>
+        <div style="font-weight:700" data-kf-order-price>${basePrice ? formatINR(basePrice) : '—'}</div>
       </div>`;
     wrap.appendChild(prod);
 
@@ -4288,6 +4288,17 @@ wrap.appendChild(gstWrap);
     }
     updateTotals(order);
 
+    function updateQuote(o) {
+      if (!o || !o.product || !o.totals) return;
+      basePrice = Number(o.product.base_price);
+      const priceNode = prod.querySelector('[data-kf-order-price]');
+      if (priceNode) priceNode.textContent = formatINR(basePrice);
+      feeNote.textContent = isPaid
+        ? `Activation fee ${formatINR(basePrice)} — inclusive of 18% GST. Payment completed.`
+        : `Activation fee ${formatINR(basePrice)} — inclusive of 18% GST. This fee is the current prevailing rate and may change if you opt to pay later.`;
+      updateTotals(o);
+    }
+
     // ---------------- PAYMENT CONFIRMATION SUPPORT NOTICE ----------------
     function createPaymentSupportNotice() {
       const notice = document.createElement('div');
@@ -4425,8 +4436,10 @@ wrap.appendChild(gstWrap);
     wrap.appendChild(createPaymentSupportNotice());
 
     // Return references needed by event wiring
-    return {
+    const boxRef = {
       wrap,
+      get basePrice() { return basePrice; },
+      updateQuote,
       couponInput,
       applyBtn,
       payBtn,
@@ -4439,6 +4452,27 @@ wrap.appendChild(gstWrap);
       paidNoticeBox,
       activateBtn
     };
+    // Refresh an already-open pending order without replacing editable fields.
+    if (!isPaid && order.order_ref) {
+      window.addEventListener('kf-activation-price-change', async function(event) {
+        if (!wrap.isConnected || !boxRef.payBtn || boxRef.payBtn.disabled ||
+            Number(event.detail?.base_price) === basePrice) return;
+        try {
+          const res = await fetch(FETCH_ORDER_BY_REF, {
+            method: 'POST', headers: {'Content-Type':'application/json'},
+            body: JSON.stringify({ref_id: order.order_ref}), cache: 'no-store'
+          });
+          const data = await res.json();
+          if (res.ok && data.ok && data.order && data.order.status !== 'paid') {
+            const hadCoupon = !!boxRef.couponApplied;
+            boxRef.updateQuote(data.order);
+            boxRef.couponApplied = null;
+            if (hadCoupon) showCouponMessage(boxRef, 'The activation fee has changed. Please apply your coupon again.', true);
+          }
+        } catch (err) { console.warn('Could not refresh activation price', err); }
+      });
+    }
+    return boxRef;
   }
 
   /* ------------------ Networking helpers for coupon/payment ------------------ */
@@ -4512,16 +4546,8 @@ wrap.appendChild(gstWrap);
         return;
       }
 
-      box.couponApplied = applied || trimmed;
-
-      box.totalsBox.innerHTML=
-        `<div style="display:flex;justify-content:space-between"><span>Subtotal</span><span>${formatINR(j.order.totals.subtotal)}</span></div>
-         <div style="display:flex;justify-content:space-between"><span>Discount</span><span>${formatINR(j.order.totals.discount)}</span></div>
-         <div style="display:flex;justify-content:space-between"><span>Taxable</span><span>${formatINR(j.order.totals.taxable)}</span></div>
-         <div style="display:flex;justify-content:space-between"><span>GST (18%)</span><span>${formatINR(j.order.totals.gst)}</span></div>
-         <div style="display:flex;justify-content:space-between;font-weight:700;border-top:1px solid #ddd;margin-top:6px;padding-top:6px">
-           <span>Total</span><span>${formatINR(j.order.totals.total)}</span>
-         </div>`;
+      box.couponApplied = applied && typeof applied === 'object' ? applied.code : (applied || trimmed);
+      box.updateQuote(j.order);
 
       // Success message centered under Apply
       showCouponMessage(box, 'Coupon applied successfully.', false);
@@ -4633,6 +4659,13 @@ function hidePaymentStatus(box) {
       hidePaymentStatus(box);
       return;
     }
+    if (saved.product && Number(saved.product.base_price) !== box.basePrice) {
+      box.updateQuote(saved);
+      box.couponApplied = null;
+      hidePaymentStatus(box);
+      showInlineError(box.payMsg, 'The activation fee has changed. Please review the updated total and confirm again.');
+      return;
+    }
 
     const code = box.couponApplied || box.couponInput.value.trim() || null;
 
@@ -4672,6 +4705,7 @@ const resp = await fetch(CREATE_ORDER_ENDPOINT, {
   body: JSON.stringify({
     member_id: id,
     coupon: code,
+    expected_base_price: box.basePrice,
 
     business_category: ($id('ord_business_category')?.value || '').trim(),
     business_name: ($id('ord_business_name')?.value || '').trim(),
@@ -4690,9 +4724,11 @@ const j = await resp.json();
 
       if (!resp.ok || !j.ok) {
         hidePaymentStatus(box);
+        if (j.reason === 'activation_price_changed' && j.order) box.updateQuote(j.order);
         showInlineError(msg, j.message || 'Could not initiate payment.');
         return;
       }
+      if (j.order) box.updateQuote(j.order);
 
       if (!j.razorpay_configured) {
         hidePaymentStatus(box);
@@ -5486,5 +5522,46 @@ if (!eventId) {
 
 </script>
 
+<!-- Activation fee effective 2027-01-01 00:00 IST. The Worker remains authoritative. -->
+<script>
+(function () {
+  let cutoff = Date.parse('2027-01-01T00:00:00+05:30');
+  let previous = 1999, revised = 2999, offset = 0, shown = null, timer = null;
+  function renderPrice() {
+    const now = Date.now() + offset;
+    const fee = now >= cutoff ? revised : previous;
+    const label = '₹' + fee.toLocaleString('en-IN');
+    document.querySelectorAll('[data-kf-plan-price]').forEach(el => { el.textContent = label; });
+    document.querySelectorAll('[data-kf-plan-price-cta]').forEach(el => { el.textContent = 'Pay ' + label + ' — Join Now'; });
+    if (shown !== null && shown !== fee) {
+      window.dispatchEvent(new CustomEvent('kf-activation-price-change', {detail: {base_price: fee}}));
+    }
+    shown = fee;
+    if (timer !== null) window.clearTimeout(timer);
+    if (now < cutoff) timer = window.setTimeout(renderPrice, Math.min(2147483647, Math.max(1, cutoff - now)));
+  }
+  async function syncPrice() {
+    const started = Date.now();
+    try {
+      const res = await fetch('/api/join/price', {cache: 'no-store'});
+      if (!res.ok) return;
+      const quote = await res.json();
+      if (!quote.ok || !Number.isFinite(quote.server_now) || !Number.isFinite(Date.parse(quote.effective_at))) return;
+      const ended = Date.now();
+      offset = quote.server_now - (started + ended) / 2;
+      cutoff = Date.parse(quote.effective_at);
+      previous = Number(quote.previous_price);
+      revised = Number(quote.revised_price);
+      renderPrice();
+    } catch (_) { /* server checkout still enforces the prevailing price */ }
+  }
+  renderPrice();
+  syncPrice();
+  window.addEventListener('pageshow', () => { renderPrice(); syncPrice(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { renderPrice(); syncPrice(); }
+  });
+})();
+</script>
 </body>
 </html>
